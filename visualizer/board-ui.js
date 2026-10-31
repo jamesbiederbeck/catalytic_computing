@@ -6,6 +6,8 @@ import {
   Board, SimTransport, WebSerialTransport, TimeoutError, BoardError, hex,
   stateToNodes, replyToNodes, sameValue, fmtValue, sweepVectors,
 } from './board.js';
+import { PhaseLeds, SimPhaseTransport, PHASE_LEDS } from './phase-leds.js';
+import { HttpSimTransport } from './core.js';
 
 const $ = id => document.getElementById(id);
 const panel = $('board-panel');
@@ -14,6 +16,8 @@ let g = null;               // last compile result (graph + hw manifest)
 let hw = null;              // g.hw if the program has a hardware lowering
 let transport = null;
 let board = null;
+let phase = null;           // PhaseLeds when the "phase LEDs" protocol is connected
+let coreOn = false;         // the cmtz-core protocol is connected (core-ui.js owns the client)
 let lastRef = null;         // reference answers for the last request
 let busy = false;
 let liveTimer = null;
@@ -50,9 +54,11 @@ async function evalRef(lanes) {
 }
 
 function refreshControls() {
-  const on = !!board, dbg = on && $('bp-proto').value === 'debug';
-  $('bp-connect').textContent = on ? 'Disconnect' : 'Connect';
-  $('bp-connect').disabled = !hw && !on;
+  const isPhase = $('bp-proto').value === 'phase', isCore = $('bp-proto').value === 'core';
+  const on = !!board, dbg = on && $('bp-proto').value === 'debug', linked = on || !!phase || coreOn;
+  $('bp-connect').textContent = linked ? 'Disconnect' : 'Connect';
+  $('bp-connect').disabled = !hw && !linked && !isPhase && !isCore;   // these two need no compiled design
+  $('bp-phase').style.display = isPhase ? '' : 'none';
   $('bp-run').disabled = !on || busy;
   $('bp-state').disabled = !dbg || busy;
   $('bp-verify').disabled = !dbg || busy;
@@ -309,10 +315,37 @@ function makeBoard(proto) {
   board = new Board(transport, hw, { protocol: proto, onTraffic: log });
 }
 
+// ── phase LEDs: the slider's k on the board ──────────────────────────────────
+
+// v is what the board answered (k mod 64), or null when nothing is shown.
+function showPhaseLeds(v) {
+  const dots = $('bp-phase-leds').children;       // left to right: LED5 ... LED0
+  for (let i = 0; i < PHASE_LEDS; i++)
+    dots[i].classList.toggle('on', v !== null && ((v >> (PHASE_LEDS - 1 - i)) & 1) === 1);
+  $('bp-phase-k').textContent = v === null ? '' :
+    `k = ${v}  ${v.toString(2).padStart(PHASE_LEDS, '0')}`;
+}
+
+function pushPhase(k) {
+  phase.show(k).catch(e => setMsg(e.message, 'fail'));
+}
+
+window.addEventListener('cmtz-phase', e => { if (phase) pushPhase(e.detail.k); });
+
+function startPhase() {
+  phase = new PhaseLeds(transport, { onTraffic: log, onShown: showPhaseLeds });
+  setStatus('connected', 'ok');
+  const m = typeof graph !== 'undefined' ? graph?.m : undefined;
+  setMsg('move the phase slider: k is shown in binary on the board LEDs' +
+    (m > 2 ** PHASE_LEDS ? ` (k < ${m}, but the board has ${PHASE_LEDS} LEDs, so k is shown modulo ${2 ** PHASE_LEDS})` : '') +
+    '. Needs the uart-adder design loaded.');
+  if (typeof tlStep !== 'undefined') pushPhase(tlStep);
+}
+
 async function connect() {
-  if (board) { await disconnect(); return; }
-  if (!hw) return;
+  if (board || phase || coreOn) { await disconnect(); return; }
   const kind = $('bp-kind').value, proto = $('bp-proto').value;
+  if (!hw && proto !== 'phase' && proto !== 'core') return;
   try {
     if (kind === 'serial') {
       if (!WebSerialTransport.supported()) {
@@ -323,13 +356,28 @@ async function connect() {
       transport = new WebSerialTransport();
       await transport.connect({ anyPort: $('bp-any').checked });
     }
+    if (proto === 'core') {
+      if (kind === 'sim') transport = new HttpSimTransport();
+      coreOn = true;
+      window.dispatchEvent(new CustomEvent('cmtz-core-attach', { detail: { transport, kind } }));
+      setStatus('connected', 'ok');
+      setMsg('cmtz-core: load, step and run it from the Chip dialog (Processor tab)');
+      refreshControls();
+      return;
+    }
+    if (proto === 'phase') {
+      if (kind === 'sim') transport = new SimPhaseTransport();
+      startPhase();
+      refreshControls();
+      return;
+    }
     makeBoard(proto);
     setStatus('connected', 'ok');
     setMsg(kind === 'serial' ? 'port open at 115200 8N1' : 'simulated board ready');
     refreshControls();
     if (proto === 'debug') await verify();
   } catch (e) {
-    transport = null; board = null;
+    transport = null; board = null; phase = null; coreOn = false;
     setStatus('offline');
     setMsg(e.name === 'NotFoundError' ? 'no port chosen' : `could not connect: ${e.message}`, 'fail');
   }
@@ -340,7 +388,9 @@ async function disconnect(why = '') {
   stopLive();
   sweeping = false;
   try { await transport?.close(); } catch {}
-  transport = null; board = null;
+  if (coreOn) window.dispatchEvent(new CustomEvent('cmtz-core-detach'));
+  transport = null; board = null; phase = null; coreOn = false;
+  showPhaseLeds(null);
   setStatus('offline');
   if (why) setMsg(why, 'fail');
   refreshControls();
@@ -375,7 +425,8 @@ $('bp-fault').addEventListener('change', () => {
   }
 });
 for (const id of ['bp-kind', 'bp-proto'])
-  $(id).addEventListener('change', async () => { if (board) await disconnect(); refreshControls(); });
+  $(id).addEventListener('change', async () => { if (board || phase || coreOn) await disconnect(); refreshControls(); });
+window.addEventListener('cmtz-core-traffic', e => log(e.detail.dir, e.detail.bytes));
 window.addEventListener('cmtz-compiled', e => onCompiled(e.detail));
 
 if (!WebSerialTransport.supported()) {

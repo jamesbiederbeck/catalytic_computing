@@ -82,6 +82,39 @@ node --test visualizer/board.test.mjs          # protocol client
 uv run pytest cmtz/tests/test_hwview.py        # hardware view + server routes
 ```
 
+## Chip dialog (▦ Chip)
+
+Two tabs.
+
+**Processor** steps a cmtz-core. In the Board panel pick protocol **cmtz-core (step build)** and
+**Web Serial** (the board, with `projects/cmtz-core-step` loaded) or **Simulated board** (the server's
+`SimCore`, same bytes). The current program is compiled to a core image (`POST /api/core/image`), so
+only real-field programs that lower to the ISA work (not the F_{p²} examples). Then:
+
+- **Load** writes the program, the inputs (editable) and any matrices, and stops at the entry.
+- **Step** (key `n` or space) runs exactly one instruction on the chip, then reads the registers back.
+  **auto clock** steps four times a second. **Pause**, **Run**, **Interrupt** and **Abort** are `H`, `G`,
+  `T` and `X`.
+- The block diagram lights the parts the next instruction uses (program memory, decode, field or
+  index ALU, register files, data memory, return stack, interrupt unit); the register grids mark what it
+  reads and writes (blue and orange outlines) and what the last step changed (yellow); the listing shows
+  the pc and where it goes next. The return stack is not readable over the UART, so it is only labelled.
+
+A core without the debugger (a plain cmtz-core) answers nothing to `H` or `N`; the panel then says so
+and only Run works.
+
+**Floorplan** draws where nextpnr placed a design on the GW2A-18C (placement only, not routing), from
+the JSON that `scripts/floorplan.py` of the fpga repo writes. Pick a bundled one from the dropdown
+(`testdata/*-floorplan.json`) or choose a file.
+
+Protocol: `core.js` (framing and client, tested against golden bytes from `cmtz/isa/host.py`),
+`core-view.js` (what to highlight), `core-ui.js` (the dialog), `cmtz/isa/hostsim.py` (the simulated core).
+
+```bash
+node --test visualizer/*.test.mjs
+uv run pytest cmtz/tests/test_hostsim.py cmtz/tests/test_disasm.py
+```
+
 ## API
 
 The server exposes the endpoints used by the SPA:
@@ -92,7 +125,10 @@ The server exposes the endpoints used by the SPA:
 | `GET` | `/api/example/<name>` | Source text of a named example |
 | `POST` | `/api/compile` | Compile source JSON `{"source": "..."}` → graph JSON |
 | `POST` | `/api/hw/eval` | `{"source": "...", "lanes": [...]}` → reference reply, state bytes and every node's value for that request |
-| `GET` | `/board.js`, `/board-ui.js` | The board panel's modules |
+| `GET` | `/board.js`, `/board-ui.js`, `/core*.js`, `/floorplan*.js`, `/phase-leds.js` | The panel's and the Chip dialog's modules |
+| `GET` | `/testdata/<name>-floorplan.json` | A bundled floorplan |
+| `POST` | `/api/core/image` | `{"source": "..."}` → cmtz-core image (words, entry, handler, input, output and matrix slots) and a per-instruction disassembly with the registers each reads and writes |
+| `POST` | `/api/core/sim` | Raw protocol bytes in, reply bytes out, for a simulated cmtz-core kept per `X-Core-Session` (`X-Core-Plain: 1` for a core without the debugger) |
 
 The `/api/compile` response includes `nodes`, `analysis`, `optimization`, `frames` (one per phase offset), `m`, and `hw`: the hardware manifest (per-node kind and pipeline stage, UART lane layout, program hash) or `{"ok": false, "error": ...}` if the program has no hardware lowering.
 
