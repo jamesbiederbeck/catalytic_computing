@@ -31,6 +31,10 @@ from cmtz.ir_nodes import (
 )
 from cmtz.backends.python_ref import PythonBackend
 from cmtz.hwview import HardwareView
+from cmtz.backends.isa_backend import emit_isa
+from cmtz.isa import CoreConfig
+from cmtz.isa.disasm import disassemble
+from cmtz.isa.hostsim import SimCore
 
 HERE = Path(__file__).parent
 
@@ -59,6 +63,52 @@ def hardware_for(source: str) -> "HardwareView | str":
     while len(_HW_CACHE) > 8:
         _HW_CACHE.popitem(last=False)
     return view
+
+
+# ── cmtz-core: program image and a simulated core ────────────────────────────
+
+CORE = CoreConfig(17, 19)               # the field cmtz-core is built for
+
+# session id -> SimCore, so a browser tab keeps one simulated core between requests
+_CORE_SIMS: "OrderedDict[str, SimCore]" = OrderedDict()
+
+
+def core_image(source: str, matrix_dims: dict | None = None) -> dict:
+    """The program as a cmtz-core image: words, entry and handler, where the
+    inputs, outputs and matrices live, and a per-instruction disassembly."""
+    result = compile_program(source, backend="python", optimize=True)
+    if not result.ok:
+        return {"ok": False, "error": "; ".join(result.errors)}
+    try:
+        bundle = emit_isa(result.ir_program, CORE, matrix_dims=matrix_dims or None)
+    except Exception as e:                  # a program for another field, or an unsupported node
+        return {"ok": False, "error": f"no cmtz-core lowering: {e}"}
+    img = bundle.image
+    slot = lambda s: {"addr": s.addr, "n": s.n}
+    return {
+        "ok": True,
+        "core": {"p": CORE.p, "q": CORE.q, "pmem": CORE.pmem_size,
+                 "dmem": CORE.dmem_size, "hash": CORE.core_hash},
+        "image": {
+            "words": img.words, "entry": img.entry, "handler": img.handler,
+            "crc": img.crc,
+            "inputs": img.inputs, "outputs": img.outputs,
+            "matrices_in": {k: slot(v) for k, v in img.matrices_in.items()},
+            "matrices_out": {k: slot(v) for k, v in img.matrices_out.items()},
+        },
+        "disasm": disassemble(img),
+        "asm": bundle.asm,
+    }
+
+
+def core_sim(session: str, data: bytes, plain: bool = False, reset: bool = False) -> bytes:
+    """Feed protocol bytes to the session's simulated core; return its reply."""
+    if reset or session not in _CORE_SIMS:
+        _CORE_SIMS[session] = SimCore(CORE, step=not plain)
+    _CORE_SIMS.move_to_end(session)
+    while len(_CORE_SIMS) > 8:
+        _CORE_SIMS.popitem(last=False)
+    return _CORE_SIMS[session].feed(data)
 
 
 # ── Phase-shifted backend ─────────────────────────────────────────────────────
@@ -259,6 +309,10 @@ class Handler(BaseHTTPRequestHandler):
                 (HERE / Path(self.path).name).is_file():
             self.send_file(HERE / Path(self.path).name,
                            STATIC_TYPES[Path(self.path).suffix])
+        elif self.path.startswith("/testdata/") and self.path.endswith("-floorplan.json") \
+                and (HERE / "testdata" / Path(self.path).name).is_file():
+            # floorplans of built designs (scripts/floorplan.py in the fpga repo), for the Chip dialog
+            self.send_file(HERE / "testdata" / Path(self.path).name, "application/json")
         elif self.path.startswith("/api/example/"):
             fname = self.path[len("/api/example/"):]
             fpath = HERE.parent / "examples" / fname
@@ -282,6 +336,26 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 self.send_json({"ok": False, "errors": [str(e)], "nodes": [],
                                 "frames": [], "m": 0}, 500)
+        elif self.path == "/api/core/image":
+            length = int(self.headers.get("Content-Length", 0))
+            try:
+                payload = json.loads(self.rfile.read(length))
+                out = core_image(payload.get("source", ""), payload.get("matrix_dims"))
+                self.send_json(out, 200 if out["ok"] else 422)
+            except Exception as e:
+                self.send_json({"ok": False, "error": str(e)}, 500)
+        elif self.path == "/api/core/sim":
+            length = int(self.headers.get("Content-Length", 0))
+            data = self.rfile.read(length)
+            session = self.headers.get("X-Core-Session", "default")[:64]
+            out = core_sim(session, data,
+                           plain=self.headers.get("X-Core-Plain") == "1",
+                           reset=self.headers.get("X-Core-Reset") == "1")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", len(out))
+            self.end_headers()
+            self.wfile.write(out)
         elif self.path == "/api/hw/eval":
             length = int(self.headers.get("Content-Length", 0))
             try:

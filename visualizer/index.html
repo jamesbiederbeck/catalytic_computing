@@ -414,6 +414,10 @@ button.ghost:hover { color: var(--text); }
   color: var(--dim); margin-top: 6px; border-top: 1px solid var(--border); padding-top: 8px;
 }
 .bp-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+#bp-phase-leds { display: inline-flex; gap: 6px; }
+#bp-phase-leds i { width: 12px; height: 12px; border-radius: 50%; background: var(--dim); opacity: .35; }
+#bp-phase-leds i.on { background: #e5484d; opacity: 1; box-shadow: 0 0 6px #e5484d; }
+#bp-phase-k { font-family: monospace; color: var(--dim); }
 .bp-row select { display: block; max-width: none; flex: 1; min-width: 0; }
 .bp-pill {
   font-size: 10px; font-weight: 600; padding: 2px 8px; border-radius: 999px; letter-spacing: 0;
@@ -459,6 +463,7 @@ details summary { cursor: pointer; color: var(--dim); }
   <span class="opt-stat" id="opt-stat"></span>
   <div class="hdr-right">
     <button class="ghost" id="board-toggle" title="FPGA board: connect over Web Serial, run, read back state">⚡ Board</button>
+    <button class="ghost" id="fp-toggle" title="Chip floorplan: where nextpnr placed the design on the FPGA">▦ Chip</button>
     <button class="ghost" id="editor-toggle" title="Toggle editor">⌨</button>
     <select id="ex-sel"><option value="">— example —</option></select>
     <button id="compile-btn">Run ▶</button>
@@ -554,9 +559,11 @@ details summary { cursor: pointer; color: var(--dim); }
           <option value="serial">Web Serial (real board)</option>
           <option value="sim">Simulated board</option>
         </select>
-        <select id="bp-proto" title="debug = I/R/S commands (cmtz-*-debug builds); basic = the projects under projects/cmtz/">
+        <select id="bp-proto" title="debug = I/R/S commands (cmtz-*-debug builds); basic = the projects under projects/cmtz/; phase LEDs = the uart-adder design, which shows the slider's k on the six board LEDs">
           <option value="debug">debug protocol</option>
           <option value="basic">basic protocol</option>
+          <option value="phase">phase LEDs (uart-adder design)</option>
+          <option value="core">cmtz-core (step build)</option>
         </select>
       </div>
       <div class="bp-row">
@@ -569,6 +576,10 @@ details summary { cursor: pointer; color: var(--dim); }
         <select id="bp-fault" title="Flip a bit in one node's state byte to see a mismatch"></select>
       </div>
       <div class="bp-msg" id="bp-msg"></div>
+      <div class="bp-row" id="bp-phase" style="display:none" title="What the board answered; the LEDs are lit when the bit is 1">
+        <span id="bp-phase-leds"><i></i><i></i><i></i><i></i><i></i><i></i></span>
+        <span id="bp-phase-k" class="bp-hint"></span>
+      </div>
 
       <h4>Inputs</h4>
       <div id="bp-lanes"></div>
@@ -1429,6 +1440,8 @@ function setStep(k, fromSlider=false) {
   if (tlMode === 'phase') applyPhaseFrame(tlStep);
   else                    applyPropStep(tlStep);
   drawViz();
+  if (tlMode === 'phase')   // the board panel can show k on the FPGA's LEDs
+    window.dispatchEvent(new CustomEvent('cmtz-phase', { detail: { k: tlStep, m: graph?.m } }));
 }
 
 function initTl() {
@@ -1685,5 +1698,7 @@ measure(power_B, mod_p) as solo_B;`;
 compile();
 </script>
 <script type="module" src="/board-ui.js"></script>
+<script type="module" src="/floorplan-ui.js"></script>
+<script type="module" src="/core-ui.js"></script>
 </body>
 </html>
