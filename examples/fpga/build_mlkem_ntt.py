@@ -23,7 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
-from cmtz.accel.mlkem_ntt import arith, rtlgen, tb_bfly, tb_core, tb_uart, uart_top
+from cmtz.accel.mlkem_ntt import arith, gowin_sim, rtlgen, tb_bfly, tb_core, tb_uart, uart_top
 from cmtz.accel.mlkem_ntt.config import NTTConfig
 
 PINS = """\
@@ -61,6 +61,7 @@ def build(out_dir: Path, cfg: NTTConfig, suffix="", freq=None, noalu=False):
         "mlkem_bfly_tb.v": tb_bfly.emit_bfly_tb(cfg.reduction, stride=211, depth=cfg.lane),
         "mlkem_ntt_core_tb.v": tb_core.emit_core_tb(cfg),
         "mlkem_ntt_uart_tb.v": tb_uart.emit_uart_tb(cfg),
+        "gowin_sim_models.v": gowin_sim.MODEL,
         "pins.cst": PINS,
     }
     ini = ["[env:default]", "board = sipeed-tang-nano-20k", "top-module = mlkem_ntt_uart"]
@@ -98,11 +99,12 @@ if __name__ == "__main__":
     ap.add_argument("--rom-reg", type=int, default=None)
     ap.add_argument("--bin-reg", type=int, default=None)
     ap.add_argument("--xreg0", action="store_true", help="no crossbar register stages (shorter pipeline)")
+    ap.add_argument("--bank-prim", default="infer", choices=("infer", "sdp"))
     ap.add_argument("--rom-ram", default="block", choices=("block", "logic"))
     ap.add_argument("--suffix", default="")
     a = ap.parse_args()
     pll = tuple(int(x) for x in a.pll.split(",")) if a.pll else None
     cfg = NTTConfig(lanes=a.lanes, reduction=a.reduction, bank_ram=a.bank_ram, pll=pll,
-                    xreg=0 if a.xreg0 else 1, wreg=0 if a.xreg0 else 1, lane=a.lane, rom_ram=a.rom_ram,
+                    xreg=0 if a.xreg0 else 1, wreg=0 if a.xreg0 else 1, lane=a.lane, rom_ram=a.rom_ram, bank_prim=a.bank_prim,
                     **{k: v for k, v in (('rd_reg', a.rd_reg), ('rom_reg', a.rom_reg), ('bin_reg', a.bin_reg)) if v is not None})
     print(build(a.out_dir, cfg, a.suffix, a.freq, a.noalu))
