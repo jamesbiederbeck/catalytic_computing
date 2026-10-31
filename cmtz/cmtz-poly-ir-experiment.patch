@@ -1,0 +1,326 @@
+diff --git a/cmtz/poly_ir.py b/cmtz/poly_ir.py
+new file mode 100644
+index 0000000..46814fb
+--- /dev/null
++++ b/cmtz/poly_ir.py
+@@ -0,0 +1,119 @@
++"""Experimental first-class polynomial *values* for CMTZ.
++
++Unlike IRPoly (a fixed-coefficient scalar Horner evaluation), an IRPolyInput
++represents coefficients supplied at runtime. These IR nodes have no generic
++Verilog lowering yet; the ML-KEM bridge is their first target-specific backend.
++"""
++from dataclasses import dataclass
++
++from .field import IRField
++from .ir_nodes import IRNode, IRProgram
++
++
++@dataclass(frozen=True)
++class PolynomialRing:
++    """R = F_p[x] / (x^degree + 1), with degree runtime coefficients.
++
++    `working field q` belongs to CMTZ's separate scalar/Cook-Mertz semantics;
++    this ring uses canonical coefficients in F_p, never arithmetic modulo q.
++    """
++    field: IRField
++    degree: int
++
++    def __post_init__(self):
++        if self.field.is_complex:
++            raise ValueError("polynomial coefficients must be in a prime field")
++        if self.degree <= 0:
++            raise ValueError("polynomial degree must be positive")
++
++    @property
++    def modulus(self) -> str:
++        return f"x^{self.degree}+1"
++
++
++@dataclass(frozen=True)
++class RootOfUnity:
++    """An element of exact multiplicative order `order` in F_p."""
++    field: IRField
++    order: int
++    value: int
++
++    def __post_init__(self):
++        p = self.field.p
++        if self.field.is_complex:
++            raise ValueError("roots must belong to a prime field")
++        if self.order < 2 or (p - 1) % self.order:
++            raise ValueError("root order must divide p-1 and be >= 2")
++        if not 1 <= self.value < p or pow(self.value, self.order, p) != 1:
++            raise ValueError("value is not a root of the requested order")
++        k, prime_divisors, n = 2, set(), self.order
++        while k * k <= n:
++            if n % k == 0:
++                prime_divisors.add(k)
++                while n % k == 0:
++                    n //= k
++            k += 1
++        if n > 1:
++            prime_divisors.add(n)
++        if any(pow(self.value, self.order // factor, p) == 1
++               for factor in prime_divisors):
++            raise ValueError("root does not have the *exact* requested order")
++
++
++@dataclass
++class IRPolyInput(IRNode):
++    """A first-class runtime coefficient vector; not a fixed Horner polynomial."""
++    ring: PolynomialRing | None = None
++
++    def __post_init__(self):
++        if self.ring is None or self.ir_field != self.ring.field:
++            raise ValueError("polynomial input requires a matching ring and field")
++        if self.parents:
++            raise ValueError("polynomial input is a leaf node")
++        self.num_registers = 0  # abstract value; backend chooses storage
++
++
++@dataclass
++class IRNTT(IRNode):
++    """ML-KEM transform semantics, independent of lane count and memory mapping.
++
++    The NTT produces the standard FIPS 203 transformed representation, *not*
++    a generic 256-point scalar DFT. Inverse uses FIPS 203 Algorithm 10.
++    """
++    root: RootOfUnity | None = None
++    direction: str = "forward"
++    variant: str = "mlkem"
++
++    def __post_init__(self):
++        if len(self.parents) != 1 or not isinstance(self.parents[0], IRPolyInput):
++            raise ValueError("NTT currently requires one polynomial input")
++        inp = self.parents[0]
++        if inp.ir_field != self.ir_field or self.root is None or self.root.field != self.ir_field:
++            raise ValueError("NTT operand/root/field mismatch")
++        if self.direction not in ("forward", "inverse"):
++            raise ValueError("NTT direction must be forward or inverse")
++        if self.variant != "mlkem":
++            raise ValueError("only the ML-KEM transform variant is implemented")
++        if (self.ir_field.p != 3329 or self.ir_field.q != 3329
++                or inp.ring.degree != 256
++                or self.root.order != 256 or self.root.value != 17):
++            raise ValueError("ML-KEM requires F_3329, degree 256 and root 17 of order 256")
++        self.num_registers = 0  # abstract value, not 256 scalar registers
++
++    @property
++    def ring(self) -> PolynomialRing:
++        return self.parents[0].ring
++
++
++def mlkem_program(direction: str = "forward") -> IRProgram:
++    """Build an ordinary CMTZ IRProgram containing a typed ML-KEM transform."""
++    field = IRField(p=3329, q=3329)
++    ring = PolynomialRing(field, 256)
++    root = RootOfUnity(field, 256, 17)
++    prog = IRProgram(ir_field=field)
++    inp = IRPolyInput(name="coefficients", ir_field=field, ring=ring)
++    op = IRNTT(name="transformed", ir_field=field, parents=[inp],
++               root=root, direction=direction)
++    prog.add_node(inp)
++    prog.add_node(op)
++    return prog
+diff --git a/cmtz/accel/mlkem_ntt/ir_bridge.py b/cmtz/accel/mlkem_ntt/ir_bridge.py
+new file mode 100644
+index 0000000..e233453
+--- /dev/null
++++ b/cmtz/accel/mlkem_ntt/ir_bridge.py
+@@ -0,0 +1,59 @@
++"""Experimental lowering from first-class CMTZ polynomial IR to ML-KEM RTL.
++
++This is intentionally a *thin* bridge. It does not claim generalized scheduling
++or .cmtz source support. It validates the mathematical IR and reuses the
++already board-tested NTT scheduler and RTL generator without rewriting them.
++"""
++from dataclasses import dataclass
++
++from cmtz.ir_nodes import IRProgram
++from cmtz.poly_ir import IRNTT, IRPolyInput
++
++from .config import NTTConfig
++from . import model, rtlgen, sched, verify, words
++
++
++@dataclass
++class LoweredNTT:
++    ir: IRNTT
++    config: NTTConfig
++    verilog: str
++    info: dict
++    forward: sched.Schedule
++    inverse: sched.Schedule
++
++    def simulate(self, coefficients: list[int]) -> list[int]:
++        """Run the generated microcode in the existing independent cycle model."""
++        if len(coefficients) != self.ir.ring.degree:
++            raise ValueError("wrong coefficient count")
++        if any(not isinstance(v, int) or not 0 <= v < self.ir.ir_field.p
++               for v in coefficients):
++            raise ValueError("noncanonical field coefficient")
++        inverse = self.ir.direction == "inverse"
++        sch = self.inverse if inverse else self.forward
++        machine = model.Machine(self.config, sch.bank_map)
++        machine.load(coefficients)
++        machine.run(words.build_words(sch), inverse)
++        return machine.dump()
++
++
++def lower_ntt(program: IRProgram, cfg: NTTConfig) -> LoweredNTT:
++    """Lower a single IRPolyInput -> IRNTT graph to existing RTL.
++
++    The ML-KEM core itself supports both forward and inverse; direction is
++    selected when executing the generated core. This bridge records the
++    mathematical operation and exposes both schedules for checking.
++    """
++    nodes = [node for _, node in program.topo_order()]
++    if len(nodes) != 2 or not isinstance(nodes[0], IRPolyInput) or not isinstance(nodes[1], IRNTT):
++        raise ValueError("experimental NTT lowering requires input -> NTT graph")
++    op = nodes[1]
++    if op.parents[0] is not nodes[0] or op.ir_field != program.ir_field:
++        raise ValueError("invalid polynomial IR dependencies")
++    if cfg.modulus != op.ir_field.p or cfg.length != op.ring.degree:
++        raise ValueError("accelerator configuration does not match IR semantics")
++    sf, si = sched.schedule(cfg, False), sched.schedule(cfg, True)
++    verify.check_schedule(sf)
++    verify.check_schedule(si)
++    verilog, info = rtlgen.emit_core(cfg)
++    return LoweredNTT(op, cfg, verilog, info, sf, si)
+diff --git a/cmtz/tests/test_poly_ir_ntt.py b/cmtz/tests/test_poly_ir_ntt.py
+new file mode 100644
+index 0000000..ae990ab
+--- /dev/null
++++ b/cmtz/tests/test_poly_ir_ntt.py
+@@ -0,0 +1,69 @@
++"""An experimental CMTZ IR -> existing ML-KEM accelerator proof of concept."""
++import random
++
++import pytest
++
++from cmtz.field import IRField
++from cmtz.poly_ir import PolynomialRing, RootOfUnity, IRPolyInput, IRNTT, mlkem_program
++from cmtz.accel.mlkem_ntt import fips203_oracle as oracle
++from cmtz.accel.mlkem_ntt.config import NTTConfig
++from cmtz.accel.mlkem_ntt.ir_bridge import lower_ntt
++from cmtz.accel.mlkem_ntt import rtlgen, verify
++
++
++def test_field_and_root_semantics():
++    f = IRField(3329, 3329)
++    ring = PolynomialRing(f, 256)
++    assert ring.modulus == "x^256+1"
++    assert RootOfUnity(f, 256, 17).order == 256
++    for value, order in [(1, 256), (17, 512), (17, 128), (0, 256)]:
++        with pytest.raises(ValueError):
++            RootOfUnity(f, order, value)
++
++
++def test_poly_input_is_not_scalar_irpoly():
++    p = mlkem_program()
++    poly, ntt = [node for _, node in p.topo_order()]
++    assert isinstance(poly, IRPolyInput)
++    assert isinstance(ntt, IRNTT)
++    assert ntt.ring.degree == 256
++    assert ntt.root.value == 17
++    assert ntt.num_registers == 0  # physical allocation deferred to backend
++
++
++@pytest.mark.parametrize("lanes", [1, 2, 4])
++@pytest.mark.parametrize("direction", ["forward", "inverse"])
++def test_ntt_ir_to_existing_accelerator(lanes, direction):
++    cfg = NTTConfig(lanes=lanes)
++    compiled = lower_ntt(mlkem_program(direction), cfg)
++    original_rtl, original_info = rtlgen.emit_core(cfg)
++    assert compiled.verilog == original_rtl
++    assert compiled.info == original_info
++    assert verify.check_schedule(compiled.forward)["ideal_issue"] == 896 // lanes
++    assert verify.check_schedule(compiled.inverse)["ideal_issue"] == 896 // lanes
++    rng = random.Random(716 + lanes)
++    samples = [
++        [0] * 256,
++        [3328] * 256,
++        [int(i == 255) for i in range(256)],
++        [rng.randrange(3329) for _ in range(256)],
++    ]
++    for sample in samples:
++        expected = oracle.ntt(sample) if direction == "forward" else oracle.ntt_inv(sample)
++        assert compiled.simulate(sample) == expected
++
++
++def test_noncanonical_coefficients_rejected():
++    compiled = lower_ntt(mlkem_program(), NTTConfig(lanes=4))
++    with pytest.raises(ValueError):
++        compiled.simulate([3329] + [0] * 255)
++    with pytest.raises(ValueError):
++        compiled.simulate([0] * 255)
++
++
++def test_incompatible_ir_rejected():
++    f = IRField(3329, 3329)
++    inp = IRPolyInput(name="in", ir_field=f, ring=PolynomialRing(f, 256))
++    with pytest.raises(ValueError):
++        IRNTT(name="bad", ir_field=f, parents=[inp],
++              root=RootOfUnity(f, 256, 17), variant="generic")
+diff --git a/docs/EXPERIMENT-POLY-IR.md b/docs/EXPERIMENT-POLY-IR.md
+new file mode 100644
+index 0000000..a7e2a55
+--- /dev/null
++++ b/docs/EXPERIMENT-POLY-IR.md
+@@ -0,0 +1,55 @@
++# Experiment: first-class polynomial IR to ML-KEM NTT
++
++This experimental bridge **does not modify `.cmtz` syntax**, the established
++`IRPoly` scalar Horner-evaluation semantics, or the validated RTL generator.
++It adds two typed `IRNode` subclasses (`IRPolyInput` and `IRNTT`) that can
++live inside `IRProgram`, a `PolynomialRing` carrying the relation
++`x^degree+1`, and an explicit, exact-order `RootOfUnity`.
++
++`IRNTT` currently only supports the FIPS 203 ML-KEM transform with field
++F_3329, 256 runtime coefficients, and root 17 of order 256. It represents
++the **incomplete** NTT defined in FIPS 203, not a generic 256-point DFT.
++Catalytic workspace semantics are orthogonal.
++
++## Run
++
++```sh
++uv run pytest cmtz/tests/test_poly_ir_ntt.py -q
++```
++
++## Example
++
++```python
++from cmtz.poly_ir import mlkem_program
++from cmtz.accel.mlkem_ntt.config import NTTConfig
++from cmtz.accel.mlkem_ntt.ir_bridge import lower_ntt
++
++program = mlkem_program(direction="forward")
++compiled = lower_ntt(program, NTTConfig(lanes=4))
++assert compiled.info["forward_words"] > 0
++# compiled.verilog is the existing core. Use normal wrapper/build flow.
++```
++
++## Experiment acceptance criteria
++
++1. Root-order validation rejects incorrect 256th roots.
++2. The IR embeds a runtime polynomial, not 256 separate constant scalar nodes.
++3. 1/2/4-lane emitted Verilog and generation info are **byte-for-byte equal** to the
++   existing specialized generator, i.e., this bridge imposes no hardware regression.
++4. Cycle-model results match the independent FIPS 203 oracle for both directions.
++5. Malformed graphs and noncanonical coefficients fail closed.
++
++## Deliberate non-goals / next steps
++
++- **No claim that `.cmtz` text now compiles to NTT.** Add DSL grammar only after this bridge
++  is validated. An initial possible form: `input_poly(f, 256); ntt(f, 256, 17) as out;`.
++- No generic polynomial evaluation, convolution, NTT lowering, or arbitrary prime.
++- No physical register/RAM allocation in `IRPolyInput`: scheduling still lives in
++  the specialized ML-KEM generator.
++- This is **not** proof that CMTZ's general graph compiler or catalytic
++  machinery produces the measured board speed. The experiment tests whether
++  the general `IRProgram` container can carry precise polynomial semantics
++  into the existing accelerator without changing the hardware.
++- On acceptance, implement a shared buffer/dependency IR that can host both
++  arbitrary field operations and memory-backed transforms, then compare against
++  the unmodified NTT baseline.
