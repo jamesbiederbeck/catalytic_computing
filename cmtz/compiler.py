@@ -79,6 +79,31 @@ def compile_program(
         result.errors.append(f"Lex error: {e}")
         return result
 
+    # Explicit opt-in DSP dialect: typed bit vectors, not finite-field proofs.
+    if tokens[0].type == 'ID' and tokens[0].value == 'dsp':
+        try:
+            from .dsp import parse_dsp
+            options = dict(backend_options or {})
+            graph = parse_dsp(source, options.pop('roms', None))
+            result.ir_program = graph
+            result.analysis_report = {'acyclic': True, 'domain': 'bitvector',
+                                      'catalytic_verified': False}
+            if backend == 'python':
+                inputs = options.pop('inputs', {k: 0 for k in graph.inputs})
+                result.backend_output = graph.evaluate(inputs)
+            elif backend == 'verilog':
+                result.backend_output = {
+                    'verilog_source': graph.emit_verilog(options.pop('module_name', 'cmtz_dsp')),
+                    'latency': graph.latency,
+                }
+            else:
+                raise ValueError(f'DSP dialect does not support backend {backend}')
+            if options:
+                raise ValueError(f'Unknown DSP backend options: {sorted(options)}')
+        except Exception as e:
+            result.errors.append(f'DSP compile error: {e}')
+        return result
+
     try:
         parser = Parser(tokens)
         ast = parser.parse()
