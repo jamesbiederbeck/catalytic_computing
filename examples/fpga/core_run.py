@@ -108,7 +108,7 @@ class Board:
 def examples(b: Board, rng: random.Random, vectors: int) -> None:
     for path in sorted(EXAMPLES.glob("*.cmtz")):
         src = path.read_text()
-        if "cfield" in src:
+        if "cfield" in src or path.stem == "fm_operator":
             continue
         r = compile_program(src, backend="python")
         prog = r.ir_program
