@@ -1,0 +1,15 @@
+-- One whole MSFA operator; Q24 arithmetic, not prime field arithmetic.
+dsp();
+input_bits(24,unsigned) as phase;
+input_bits(24,unsigned) as modulation;
+input_bits(28,signed) as gain;
+wrap_add(phase,modulation) as angle;
+slice_bits(angle,14,10,unsigned) as address;
+slice_bits(angle,0,14,unsigned) as fraction;
+rom_read(sine_delta,address,44,unsigned) as entry;
+slice_bits(entry,26,18,signed) as delta;
+slice_bits(entry,0,26,signed) as base;
+mul_shift(delta,fraction,14,26,signed) as interp;
+wrap_add(base,interp) as sine;
+mul_shift(sine,gain,24,32,signed) as sample;
+output_bits(sample) as sample_out;

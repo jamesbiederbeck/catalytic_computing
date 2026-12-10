@@ -18,8 +18,9 @@ from cmtz.isa import sim as S
 from cmtz.isa.encoding import decode, written_registers
 
 EXAMPLES = Path(__file__).resolve().parent.parent.parent / "examples"
+# fm_operator is a dsp() program with its own bindings (ROM); the ISA backend does not take it
 REAL = [f for f in sorted(EXAMPLES.glob("*.cmtz"))
-        if "cfield" not in f.read_text()]
+        if "cfield" not in f.read_text() and f.stem != "fm_operator"]
 
 
 def ir(path_or_src):
