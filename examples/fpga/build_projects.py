@@ -62,7 +62,8 @@ IO_PORT "rx" IO_TYPE=LVCMOS33 PULL_MODE=UP;
     f'IO_PORT "leds[{i}]" IO_TYPE=LVCMOS33;\n' for i in range(6))
 
 # (source file, project slug); file order is the example order
-SKIP = {"12_cost_chain", "fibonacci"}
+# fm_operator is a dsp() program needing a ROM binding; it is built by the FM experiment, not here
+SKIP = {"12_cost_chain", "fibonacci", "fm_operator"}
 
 # Default build flag is `yosys-extra-options = -noalu` (arithmetic in LUTs).
 # A project gets yosys's default ALU mapping only if it is listed in
